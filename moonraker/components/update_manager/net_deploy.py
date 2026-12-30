@@ -279,6 +279,10 @@ class NetDeploy(AppDeploy):
     async def _get_remote_version(self) -> None:
         result = await self._fetch_github_version()
         if not result:
+            if self.last_error and self.version != "?":
+                # GitHub is unreachable: keep the installed version and
+                # report the client as current until the next successful check.
+                self.remote_version = self.version
             return
         self.remote_version = result.get("tag_name", result.get("name")) or "?"
         assets: List[Dict[str, Any]] = result.get("assets", [{}])

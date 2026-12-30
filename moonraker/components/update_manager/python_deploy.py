@@ -245,8 +245,14 @@ class PythonDeploy(AppDeploy):
             raise
         except Exception:
             self.log_exc(f"Error Refreshing Python Package: {self.name}")
+            self._keep_installed_version()
         self._log_package_info()
         self._save_state()
+
+    def _keep_installed_version(self) -> None:
+        if self.current_version.is_valid_version():
+            self.upstream_version = self.current_version
+            self.upstream_sha = self.current_sha
 
     async def _refresh_pip(self) -> None:
         # Perform a dry-run install to see if an update is available.
@@ -299,6 +305,7 @@ class PythonDeploy(AppDeploy):
             )
             if resp.status_code != 304 and resp.has_error():
                 self.log_info(f"Github Request Error - {resp.error}")
+                self._keep_installed_version()
                 return
             commit_list: List[Dict[str, Any]] = cast(list, resp.json())
             if not commit_list:
@@ -320,6 +327,7 @@ class PythonDeploy(AppDeploy):
         )
         if resp.status_code != 304 and resp.has_error():
             self.log_info(f"Github Request Error - {resp.error}")
+            self._keep_installed_version()
             return
         release = resp.json()
         result: Dict[str, Any] = {}

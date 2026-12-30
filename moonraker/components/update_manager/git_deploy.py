@@ -348,9 +348,24 @@ class GitRepo:
                             "Hard Recovery not available"
                         )
                         self.recovery_url = "?"
+                remote_available = True
                 if need_fetch:
-                    await self.fetch()
-                self.diverged = await self.check_diverged()
+                    try:
+                        await self.fetch()
+                    except Exception:
+                        # Keep the installed version when GitHub or the
+                        # remote is unreachable.  A later refresh with
+                        # network access will compare against upstream.
+                        remote_available = False
+                        self.git_messages.clear()
+                        logging.info(
+                            f"Git Repo {self.alias}: Unable to fetch remote "
+                            "updates, keeping the installed version"
+                        )
+                if remote_available:
+                    self.diverged = await self.check_diverged()
+                else:
+                    self.diverged = False
 
                 # Parse GitHub Owner from URL
                 owner_match = re.match(r"https?://[^/]+/([^/]+)", self.upstream_url)
@@ -368,23 +383,31 @@ class GitRepo:
                     "--always --tags --long --dirty --abbrev=8"
                 )
                 cur_ver = GitVersion(git_desc.strip())
-                upstream_ver = await self._get_upstream_version()
-                await self._set_versions(cur_ver, upstream_ver)
+                if remote_available:
+                    upstream_ver = await self._get_upstream_version()
+                    await self._set_versions(cur_ver, upstream_ver)
 
-                # Get Commits Behind
-                self.commits_behind = []
-                if self.commits_behind_count > 0:
-                    cbh = await self.get_commits_behind()
-                    tagged_commits = await self.get_tagged_commits()
-                    debug_msg = '\n'.join(
-                        [f"{k}: {v}" for k, v in tagged_commits.items()]
-                    )
-                    logging.debug(f"Git Repo {self.alias}: Tagged Commits\n{debug_msg}")
-                    for i, commit in enumerate(cbh):
-                        tag = tagged_commits.get(commit['sha'], None)
-                        if i < 30 or tag is not None:
-                            commit['tag'] = tag
-                            self.commits_behind.append(commit)
+                    # Get Commits Behind
+                    self.commits_behind = []
+                    if self.commits_behind_count > 0:
+                        cbh = await self.get_commits_behind()
+                        tagged_commits = await self.get_tagged_commits()
+                        debug_msg = '\n'.join(
+                            [f"{k}: {v}" for k, v in tagged_commits.items()]
+                        )
+                        logging.debug(
+                            f"Git Repo {self.alias}: Tagged Commits\n{debug_msg}"
+                        )
+                        for i, commit in enumerate(cbh):
+                            tag = tagged_commits.get(commit['sha'], None)
+                            if i < 30 or tag is not None:
+                                commit['tag'] = tag
+                                self.commits_behind.append(commit)
+                else:
+                    await self._set_versions(cur_ver, cur_ver)
+                    self.upstream_commit = self.current_commit
+                    self.commits_behind = []
+                    self.commits_behind_count = 0
                 self._check_warnings()
             except Exception:
                 logging.exception(f"Git Repo {self.alias}: Initialization failure")

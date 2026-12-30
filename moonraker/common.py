@@ -12,9 +12,10 @@ import re
 import inspect
 import dataclasses
 import time
+import urllib.parse
 from enum import Enum, Flag, auto
 from abc import ABCMeta, abstractmethod
-from .utils import Sentinel
+from .utils import Sentinel, parse_ip_address, get_item_lowercase
 from .utils import json_wrapper as jsonw
 from .utils.exceptions import ServerError, AgentError
 
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     from .components.database import DBProviderWrapper
     from .utils import IPAddress
     from asyncio import Future
+    from tornado.web import RequestHandler
     _C = TypeVar("_C", str, bool, float, int)
     _F = TypeVar("_F", bound="ExtendedFlag")
     ConvType = Union[str, bool, float, int]
@@ -179,6 +181,118 @@ class RenderableTemplate(metaclass=ABCMeta):
     async def render_async(self, context: Dict[str, Any] = {}) -> str:
         ...
 
+@dataclasses.dataclass(frozen=True)
+class ConnInfo:
+    address: IPAddress | None
+    proxy_addr: IPAddress | None
+    protocol: str = "http"
+    origin: str | None = None
+    host: str | None = None
+    sec_fetch_site: str | None = None
+
+    def __eq__(self, value: object) -> bool:
+        if not isinstance(value, ConnInfo):
+            return False
+        # Browsers don't send the Origin header for same-origin
+        # GET and HEAD requests, nor does it send it for cross
+        # origin requests not made in cors mode.  These connections
+        # need to be equivalent for trusted client matching to work,
+        # so we don't compare the Sec-Fetch-Site headers.  The origin
+        # headers are compared only if both are supplied
+        return (
+            self.address == value.address and
+            self.proxy_addr == value.proxy_addr and
+            self.protocol == value.protocol and
+            self.host == value.host and
+            (
+                self.origin is None or value.origin is None
+                or self.origin == value.origin
+            )
+        )
+
+    def __hash__(self) -> int:
+        # Similar situation as __eq__(), the hash omits the Origin
+        # and Sec-Fetch-Site headers
+        return hash((
+            self.address, self.proxy_addr, self.protocol, self.host
+        ))
+
+    def __str__(self) -> str:
+        return (
+            "ConnInfo:\n"
+            f"Client IP Address = {self.address}\n"
+            f"Proxy IP Address = {self.proxy_addr}\n"
+            f"Protocol = {self.protocol}\n"
+            f"Origin Header = {self.origin}\n"
+            f"Host Header = {self.host}\n"
+            f"Sec-Fetch-Site Header = {self.sec_fetch_site}"
+        )
+
+    @property
+    def is_proxied(self) -> bool:
+        return self.proxy_addr is not None
+
+    @property
+    def is_same_origin(self) -> bool:
+        if self.sec_fetch_site is None:
+            # Sec-Fetch-Site header not provided.  This request
+            # comes from an older browser or a non-browser application.
+            # Fall back to direct comparison of origin and host headers.
+            # When no origin is provided assume that this is a same-origin
+            # request
+            return self._compare_origin_to_host()
+        else:
+            # Use the value of the Sec-Fetch-Site header to determine
+            # whether or not this is a same origin request.
+            # Sec-Fetch-Site == same-origin or none - Same Origin Request
+            # Sec-Fetch-Site == cross-site or same-site - Cross Origin Request
+            return self.sec_fetch_site in ("same-origin", "none")
+
+    def host_to_url(self) -> str:
+        if self.host is None:
+            return ""
+        return f"{self.protocol}://{self.host}"
+
+    def _compare_origin_to_host(self, default: bool = True) -> bool:
+        '''
+        Returns True when the domain and port of the url in the
+        Origin header matches the value in the Host header.  When
+        the Origin header is not provided return the default value
+        selected by the caller.
+        '''
+        if self.origin is not None:
+            origin = urllib.parse.urlsplit(self.origin).netloc.lower()
+            return origin == self.host
+        return default
+
+    @classmethod
+    def from_request(cls, request_hdlr: RequestHandler) -> ConnInfo:
+        request = request_hdlr.request
+        use_xheaders: bool = request_hdlr.settings["use_xheaders"]
+        remote_ip = parse_ip_address(request.remote_ip)
+        proxy_ip: IPAddress | None = None
+        if remote_ip is not None and use_xheaders:
+            xh_ip: str = request.headers.get("X-Forwarded-For", "")
+            for xh_ip in map(str.strip, reversed(xh_ip.split(","))):
+                # Assume that the original IP is a trusted proxy, the actual
+                # test for trust will occur during the authentication step.
+                # Use the rightmost IP address that does not match the proxy
+                # IP if it exists.
+                if xh_ip != str(remote_ip):
+                    break
+            # Prefer X-Real-Ip if its supplied
+            xh_ip = request.headers.get("X-Real-Ip", xh_ip).strip()
+            x_ip_addr = parse_ip_address(xh_ip)
+            if x_ip_addr is not None:
+                proxy_ip = remote_ip
+                remote_ip = x_ip_addr
+        proto = request.protocol
+        origin = get_item_lowercase(request.headers, "Origin")
+        host = get_item_lowercase(request.headers, "Host")
+        sec_fetch_site = request.headers.get("Sec-Fetch-Site")
+        return cls(remote_ip, proxy_ip, proto, origin, host, sec_fetch_site)
+
+
 @dataclasses.dataclass
 class UserInfo:
     username: str
@@ -224,11 +338,11 @@ class APIDefinition:
         args: Dict[str, Any],
         request_type: RequestType,
         transport: Optional[APITransport] = None,
-        ip_addr: Optional[IPAddress] = None,
+        conn_info: Optional[ConnInfo] = None,
         user: Optional[UserInfo] = None
     ) -> Coroutine:
         return self.callback(
-            WebRequest(self.endpoint, args, request_type, transport, ip_addr, user)
+            WebRequest(self.endpoint, args, request_type, transport, conn_info, user)
         )
 
     @property
@@ -268,10 +382,6 @@ class APIDefinition:
                 )
         rpc_methods: List[str] = []
         if is_remote:
-            # Request Types have no meaning for remote requests.  Therefore
-            # both GET and POST http requests are accepted.  JRPC requests do
-            # not need an associated RequestType, so the unknown value is used.
-            request_types = RequestType.GET | RequestType.POST
             rpc_methods.append(http_path[1:].replace('/', '.'))
         elif transports != TransportType.HTTP:
             name_parts = http_path[1:].split('/')
@@ -318,8 +428,8 @@ class APITransport:
         return None
 
     @property
-    def ip_addr(self) -> Optional[IPAddress]:
-        return None
+    def conn_info(self) -> ConnInfo:
+        return ConnInfo(None, None)
 
     def screen_rpc_request(
         self, api_def: APIDefinition, req_type: RequestType, args: Dict[str, Any]
@@ -423,30 +533,22 @@ class BaseRemoteConnection(APITransport):
         api_key: Optional[str] = None
     ) -> None:
         auth: AuthComp = self.server.lookup_component("authorization", None)
-        if auth is None:
-            return
+        uinfo: UserInfo | None = None
         # Clients such as KlipperScreen always include api_key/access_token
         # in identify.  An empty value means "not provided", not "invalid".
         if not token:
             token = None
         if not api_key:
             api_key = None
-        try:
+        if auth is not None:
             if token is not None:
-                self.user_info = auth.validate_jwt(token)
+                uinfo = auth.validate_jwt(token)
             elif api_key is not None:
-                self.user_info = auth.validate_api_key(api_key)
-            elif self._need_auth:
-                raise self.server.error("Unauthorized", 401)
-        except self.server.error:
-            if self._user_info is not None:
-                logging.info(
-                    f"Connection {self._uid}: Trusted Client attempt at user/api-key "
-                    "authentication failed.  Revoking trusted authentication."
-                )
-            self._user_info = None
-            self._need_auth = True
-            raise
+                uinfo = auth.validate_api_key(api_key)
+        if uinfo is not None:
+            self.user_info = uinfo
+        elif self._need_auth:
+            raise self.server.error("Unauthorized", 401)
 
     def check_authenticated(self, api_def: APIDefinition) -> None:
         if not self._need_auth:
@@ -545,14 +647,16 @@ class WebRequest:
         args: Dict[str, Any],
         request_type: RequestType = RequestType(0),
         transport: Optional[APITransport] = None,
-        ip_addr: Optional[IPAddress] = None,
+        conn_info: Optional[ConnInfo] = None,
         user: Optional[UserInfo] = None
     ) -> None:
         self.endpoint = endpoint
         self.args = args
         self.transport = transport
         self.request_type = request_type
-        self.ip_addr: Optional[IPAddress] = ip_addr
+        if conn_info is None:
+            conn_info = ConnInfo(None, None)
+        self.conn_info = conn_info
         self.current_user = user
 
     def get_endpoint(self) -> str:
@@ -575,8 +679,8 @@ class WebRequest:
             return self.transport
         return None
 
-    def get_ip_address(self) -> Optional[IPAddress]:
-        return self.ip_addr
+    def get_conn_info(self) -> ConnInfo:
+        return self.conn_info
 
     def get_current_user(self) -> Optional[UserInfo]:
         return self.current_user
@@ -853,7 +957,8 @@ class JsonRPC:
         try:
             transport.screen_rpc_request(api_definition, request_type, params)
             result = await api_definition.request(
-                params, request_type, transport, transport.ip_addr, transport.user_info
+                params, request_type, transport, transport.conn_info,
+                transport.user_info
             )
         except TypeError as e:
             return self.build_error(

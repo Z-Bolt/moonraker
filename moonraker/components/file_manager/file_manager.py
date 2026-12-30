@@ -335,9 +335,11 @@ class FileManager:
                     "Access to .git folders is forbidden", 403
                 )
             return True
+        req_parts = req_path.parts
         for name, (res_path, can_read) in self.reserved_paths.items():
+            res_parts = res_path.parts
             if (
-                (res_path == req_path or res_path in req_path.parents) and
+                req_parts[:len(res_parts)] == res_parts and
                 (need_write or not can_read)
             ):
                 if not raise_error:
@@ -799,8 +801,10 @@ class FileManager:
                 (path.is_symlink() and path.is_file())
             ):
                 permissions = "r"
+            real_parts = real_path.parts
             for name, (res_path, can_read) in self.reserved_paths.items():
-                if (res_path == real_path or res_path in real_path.parents):
+                res_parts = res_path.parts
+                if real_parts[:len(res_parts)] == res_parts:
                     if not can_read:
                         permissions = ""
                         break
@@ -862,10 +866,9 @@ class FileManager:
             if dir_path:
                 filename = os.path.join(dir_path, filename)
             dest_path = os.path.abspath(os.path.join(root_path, filename))
-        # Validate the path.  Don't allow uploads to a parent of the root
-        if not dest_path.startswith(root_path):
-            raise self.server.error(
-                f"Cannot write to path: {dest_path}")
+            # Validate the path.  Don't allow uploads to a parent of the root
+            if os.path.commonpath([root_path, dest_path]) != root_path:
+                raise self.server.error(f"Cannot write to path: {dest_path}")
         start_print: bool = upload_args.get('print', "false") == "true"
         f_ext = os.path.splitext(dest_path)[-1].lower()
         unzip_ufp = f_ext == ".ufp" and root == "gcodes"
@@ -2558,6 +2561,7 @@ class MetadataStorage:
                 list(self.pending_requests.items())[0]
             if self._has_valid_data(fname, path_info):
                 mevt.set()
+                self.pending_requests.pop(fname, None)
                 continue
             ufp_path: Optional[str] = path_info.get('ufp_path', None)
             retries = 3

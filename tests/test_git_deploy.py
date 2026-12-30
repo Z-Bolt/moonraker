@@ -89,3 +89,19 @@ async def test_find_current_branch_no_branch_keeps_previous_tracking() -> None:
     assert repo.git_remote == "origin"
     assert repo.git_branch == "master"
     repo.config_get.assert_not_awaited()
+
+
+def test_recovery_branch_keeps_installed_branch() -> None:
+    repo = GitRepo.__new__(GitRepo)
+    repo.primary_branch = "master"
+    repo.git_branch = "Z-BoltUI3.1"
+    assert repo.get_recovery_branch() == "Z-BoltUI3.1"
+
+
+def test_recovery_branch_falls_back_when_unknown() -> None:
+    repo = GitRepo.__new__(GitRepo)
+    repo.primary_branch = "master"
+    repo.git_branch = "?"
+    assert repo.get_recovery_branch() == "master"
+    repo.git_branch = "(no branch)"
+    assert repo.get_recovery_branch() == "master"

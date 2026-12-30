@@ -124,7 +124,7 @@ class GitDeploy(AppDeploy):
                     await self.repo.checkout("-- .")
                 except self.server.error:
                     pass
-            await self.repo.checkout(self.primary_branch)
+            await self.repo.checkout(self.repo.get_recovery_branch())
             await self.repo.reset(reset_ref)
             await self._update_repo_state()
         self.repo.set_rollback_state(None)
@@ -940,16 +940,41 @@ class GitRepo:
             if self.backup_path.exists():
                 await event_loop.run_in_thread(shutil.rmtree, self.backup_path)
             await self._check_lock_file_exists(remove=True)
+            clone_branch = self.get_recovery_branch()
             cmd = (
-                f"clone --branch {self.primary_branch} --filter=blob:none "
+                f"clone --branch {clone_branch} --filter=blob:none "
                 f"{self.recovery_url} {self.backup_path}"
             )
             try:
                 await self._run_git_cmd_async(cmd, 1, False, False)
             except Exception as e:
-                self.cmd_helper.notify_update_response(
-                    f"Git Repo {self.alias}: Git Clone Failed")
-                raise self.server.error("Git Clone Error") from e
+                if clone_branch != self.primary_branch:
+                    logging.info(
+                        f"Git Repo {self.alias}: Clone of branch "
+                        f"'{clone_branch}' failed, falling back to "
+                        f"'{self.primary_branch}'"
+                    )
+                    if self.backup_path.exists():
+                        await event_loop.run_in_thread(
+                            shutil.rmtree, self.backup_path
+                        )
+                    cmd = (
+                        f"clone --branch {self.primary_branch} "
+                        f"--filter=blob:none {self.recovery_url} "
+                        f"{self.backup_path}"
+                    )
+                    try:
+                        await self._run_git_cmd_async(cmd, 1, False, False)
+                    except Exception as fallback_error:
+                        self.cmd_helper.notify_update_response(
+                            f"Git Repo {self.alias}: Git Clone Failed")
+                        raise self.server.error(
+                            "Git Clone Error"
+                        ) from fallback_error
+                else:
+                    self.cmd_helper.notify_update_response(
+                        f"Git Repo {self.alias}: Git Clone Failed")
+                    raise self.server.error("Git Clone Error") from e
             if self.src_path.exists():
                 await event_loop.run_in_thread(shutil.rmtree, self.src_path)
             await event_loop.run_in_thread(
@@ -1084,6 +1109,15 @@ class GitRepo:
             self.git_folder_path.parent.name in ("modules", "worktrees")
         )
 
+    def get_recovery_branch(self) -> str:
+        # Recover onto the currently installed branch when it is known.
+        # Falling back to primary_branch (usually master) would replace a
+        # custom deployment branch such as Z-BoltUI3.1.
+        branch = self.git_branch
+        if branch and branch != "?" and not branch.startswith("("):
+            return branch
+        return self.primary_branch
+
     def is_valid(self) -> bool:
         return (
             "?" not in (self.git_branch, self.git_remote, self.upstream_commit) and
@@ -1118,15 +1152,21 @@ class GitRepo:
         Returns the ref to reset to for "soft" recovery requests.  The
         preference is to reset to the current commit, however that is
         only possible if the commit is known and if it is an ancestor of
-        the primary branch.
+        the installed recovery branch.
         """
         if upstream_ref is None:
-            remote = await self.config_get(f"branch.{self.primary_branch}.remote")
+            recovery_branch = self.get_recovery_branch()
+            remote = await self.config_get(f"branch.{recovery_branch}.remote")
+            if remote is None and recovery_branch != self.primary_branch:
+                recovery_branch = self.primary_branch
+                remote = await self.config_get(
+                    f"branch.{self.primary_branch}.remote"
+                )
             if remote is None:
                 raise self.server.error(
-                    f"Failed to find remote for primary branch '{self.primary_branch}'"
+                    f"Failed to find remote for recovery branch '{recovery_branch}'"
                 )
-            upstream_ref = f"{remote}/{self.primary_branch}"
+            upstream_ref = f"{remote}/{recovery_branch}"
         reset_commits: List[str] = []
         if self.pinned_commit is not None:
             reset_commits.append(self.pinned_commit)
